@@ -39,8 +39,6 @@
 	<string>需要健康權限以喚醒 Apple Watch 上的 Companion App 並開始戶外定位工作階段。</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>需要健康權限以在 Apple Watch 建立運動工作階段，維持背景精確 GPS。</string>
-	<key>NSSupportsLiveActivities</key>
-	<true/>
 	<key>NSUbiquitousContainers</key>
 	<dict>
 		<key>iCloud.com.invisibleworkshop.watchgpsbridge</key>
@@ -68,6 +66,14 @@
 			</array>
 		</dict>
 	</dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.invisibleworkshop.watchgpsbridge.refresh</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

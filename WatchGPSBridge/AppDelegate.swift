@@ -8,6 +8,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // Must register BG tasks before the app finishes launching.
+        BackgroundRefreshCoordinator.register()
+
+        // Activate WC before any scene/UI. Background WatchConnectivity wakes otherwise
+        // can deliver transferUserInfo with no delegate and appear to "wait until you open the app".
+        _ = PhoneSessionManager.shared
+        StaleSignalMonitor.shared.ensureStarted(session: PhoneSessionManager.shared)
+        BackgroundRefreshCoordinator.scheduleIfNeeded()
+
         NotificationCenter.default.addObserver(
             forName: UIScene.didActivateNotification,
             object: nil,
@@ -49,6 +58,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         URLRouter.handle(url)
         return true
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        BackgroundRefreshCoordinator.scheduleIfNeeded()
     }
 
     /// Belt-and-suspenders: if Shortcuts still creates a 2nd scene, drop the newer one.

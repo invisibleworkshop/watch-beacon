@@ -50,6 +50,36 @@ public enum GPXCodec {
         Data(encode(points: points, name: name, createdAt: createdAt).utf8)
     }
 
+    /// Fast point count without building `[GPSPoint]` (safe for launch / disk totals).
+    public static func countTrackPoints(in data: Data) -> Int {
+        data.withUnsafeBytes { raw -> Int in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress, raw.count >= 6 else { return 0 }
+            // Match ASCII "<trkpt" / "<TRKPT" case-insensitively.
+            let needle: [UInt8] = [0x3C, 0x74, 0x72, 0x6B, 0x70, 0x74] // <trkpt
+            var count = 0
+            var i = 0
+            let n = raw.count
+            while i <= n - 6 {
+                var matched = true
+                for j in 0..<6 {
+                    let b = base[i + j]
+                    let lower = (b >= 65 && b <= 90) ? b + 32 : b
+                    if lower != needle[j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    count += 1
+                    i += 6
+                } else {
+                    i += 1
+                }
+            }
+            return count
+        }
+    }
+
     public static func decode(data: Data) throws -> [GPSPoint] {
         guard let xml = String(data: data, encoding: .utf8) else {
             throw GPXError.invalidEncoding

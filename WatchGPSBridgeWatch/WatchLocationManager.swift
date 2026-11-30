@@ -103,6 +103,18 @@ final class WatchLocationManager: NSObject, ObservableObject {
         publishStatus()
     }
 
+    /// Hard reset location + workout session (watchOS cannot quit/relaunch the app itself).
+    func forceRestartTracking() async {
+        lastError = "強制重啟中…"
+        publishStatus()
+        stopTracking()
+        lastAcceptedAt = nil
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        startTracking()
+        lastError = nil
+        publishStatus()
+    }
+
     func currentStatus() -> WatchStatus {
         WatchStatus(
             isTracking: isTracking,

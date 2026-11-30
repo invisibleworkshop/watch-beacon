@@ -13,7 +13,7 @@ settings:
     DEVELOPMENT_TEAM: VHX5NF3JWK
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1"
-    CURRENT_PROJECT_VERSION: "22"
+    CURRENT_PROJECT_VERSION: "39"
     MARKETING_VERSION: "1.0.0"
 targets:
   WatchGPSBridge:
@@ -22,7 +22,6 @@ targets:
     sources:
       - path: WatchGPSBridge
       - path: Shared
-      - path: WatchGPSBridgeLiveActivity/TrackingActivityAttributes.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.invisibleworkshop.watchgpsbridge
@@ -37,29 +36,16 @@ targets:
         INFOPLIST_KEY_UIApplicationSupportsMultipleScenes: false
         # Only uses Apple OS crypto. Skips TestFlight encryption questionnaire.
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: WatchGPSBridge/WatchGPSBridge.Debug.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: WatchGPSBridge/WatchGPSBridge.entitlements
     dependencies:
       - target: WatchGPSBridgeWatch
         embed: true
-      - target: WatchGPSBridgeWidgetExtension
-        embed: true
     scheme:
       gatherCoverageData: false
-
-  WatchGPSBridgeWidgetExtension:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: WatchGPSBridgeLiveActivity
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.invisibleworkshop.watchgpsbridge.WidgetExtension
-        PRODUCT_NAME: WatchGPSBridgeWidgetExtension
-        INFOPLIST_FILE: WatchGPSBridgeLiveActivity/Info.plist
-        GENERATE_INFOPLIST_FILE: false
-        SKIP_INSTALL: true
-        TARGETED_DEVICE_FAMILY: "1"
-        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
-        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
 
   WatchGPSBridgeWatch:
     type: application
@@ -77,6 +63,12 @@ targets:
         SKIP_INSTALL: true
         TARGETED_DEVICE_FAMILY: "4"
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+      configs:
+        Debug:
+          # Must match Mac Debug: CloudKit Development, or uploads never appear on Mac.
+          CODE_SIGN_ENTITLEMENTS: WatchGPSBridgeWatch/WatchGPSBridgeWatch.Debug.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: WatchGPSBridgeWatch/WatchGPSBridgeWatch.entitlements
   PreciseGeotagMac:
     type: application
     platform: macOS
@@ -89,6 +81,9 @@ targets:
         PRODUCT_NAME: PreciseGeotag
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_ENTITLEMENTS: PreciseGeotagMac/PreciseGeotagMac.entitlements
+        CODE_SIGN_IDENTITY: "Apple Development"
+        ENABLE_HARDENED_RUNTIME: true
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: 精確定位 Geotag
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.photography
         INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © invisibleworkshop"
@@ -98,6 +93,14 @@ targets:
         SDKROOT: macosx
         SUPPORTED_PLATFORMS: macosx
         SUPPORTS_MACCATALYST: false
+      configs:
+        Debug:
+          # Local Xcode runs must hit CloudKit Development; without this Mac often
+          # defaults to Production → "Invalid Bundle ID for container".
+          CODE_SIGN_ENTITLEMENTS: PreciseGeotagMac/PreciseGeotagMac.Debug.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: PreciseGeotagMac/PreciseGeotagMac.entitlements
+
 
 schemes:
   WatchGPSBridge:
@@ -105,7 +108,6 @@ schemes:
       targets:
         WatchGPSBridge: all
         WatchGPSBridgeWatch: all
-        WatchGPSBridgeWidgetExtension: all
     run:
       config: Debug
     archive:

@@ -1,78 +1,59 @@
 import AppIntents
+import UIKit
 
-/// Starts the **phone** recording session and wakes the Watch so it can feed GPS to the phone.
-struct StartWatchGPSTrackingIntent: AppIntent {
-    static var title: LocalizedStringResource = "開始手機記錄"
-    static var description = IntentDescription("啟動精確定位開始記錄；並喚醒手錶傳送 GPS。僅對手錶開 GPS 不會寫入。")
-    static var openAppWhenRun: Bool = true
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        await PhoneSessionManager.shared.wakeWatchAndStartTracking()
-        return .result(dialog: "手機精確定位已開始記錄。正在要求手錶傳送 GPS；若之後沒訊號會通知。")
-    }
-}
-
-struct StopWatchGPSTrackingIntent: AppIntent {
-    static var title: LocalizedStringResource = "停止手機記錄"
-    static var description = IntentDescription("結束手機記錄，並請手錶停止定位。")
-    static var openAppWhenRun: Bool = true
+/// Runs from Shortcuts Automation **without** forcing the app UI open (avoids
+/// “The request to open … was denied” when the phone is locked / Focus / unattended).
+/// Success is silent; failure posts a local notification **before** CloudKit work
+/// (background automations are short-lived — sync must not delay the alert).
+struct CheckWatchRecordingIntent: AppIntent {
+    static var title: LocalizedStringResource = "檢查手錶記錄狀態"
+    static var description = IntentDescription(
+        "在背景查詢手錶是否在運作，並驗證 CloudKit。僅在無法連線或未運作時發出通知。請用捷徑「自動化」排程；關閉「執行前詢問」。"
+    )
+    /// false = do not request to open the app UI (Shortcuts denials happen with true + lock screen).
+    static var openAppWhenRun: Bool = false
 
     @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        PhoneSessionManager.shared.stopTrackingOnWatch()
-        return .result(dialog: "已停止手機記錄，並送出停止定位指令。")
-    }
-}
-
-/// Hourly Shortcuts: keep the **phone** recording session alive (open app + monitor + record).
-struct EnsureWatchGPSTrackingIntent: AppIntent {
-    static var title: LocalizedStringResource = "檢查並維持手機記錄"
-    static var description = IntentDescription("確保精確定位在手機端持續監視並記錄手錶訊號；未開始記錄則略過。訊號中斷時會重喚醒手錶。")
-    static var openAppWhenRun: Bool = true
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        switch await PhoneSessionManager.shared.ensureTrackingHealthy() {
-        case .idle:
-            return .result(dialog: "手機尚未開始記錄，已略過。請先「開始手機記錄」；只對手錶開 GPS 不會寫入。")
-        case .healthy:
-            return .result(dialog: "手機精確定位正在記錄，手錶訊號正常。")
-        case .rewoke(true):
-            return .result(dialog: "手機已恢復記錄，並重新喚醒手錶以繼續傳送訊號。")
-        case .rewoke(false):
-            return .result(dialog: "手機已在記錄狀態，但無法喚醒手錶，請查看通知。")
+    func perform() async throws -> some IntentResult {
+        var bgTask = UIBackgroundTaskIdentifier.invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "CheckWatchRecording") {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
         }
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
+
+        _ = PhoneSessionManager.shared
+        // Background WC wake is slow; allow more than a foreground tap.
+        let result = await PhoneSessionManager.shared.checkWatchRecordingStatus(waitForReply: 8)
+        if result.isOK {
+            StaleSignalMonitor.shared.noteFreshWatchContact()
+        } else {
+            // Notify first — CloudKit below can exhaust the automation budget.
+            await NotificationManager.shared.refreshAuthorizationStatus()
+            NotificationManager.shared.notifyWatchRecordingCheck(result)
+        }
+        await CloudKitTrackSync.shared.syncNow()
+        return .result()
     }
 }
 
 struct WatchGPSBridgeShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
-            intent: StartWatchGPSTrackingIntent(),
+            intent: CheckWatchRecordingIntent(),
             phrases: [
-                "開始 \(.applicationName) 記錄",
-                "用 \(.applicationName) 開始定位記錄"
+                "檢查 \(.applicationName) 手錶記錄",
+                "查 \(.applicationName) 是否在記錄",
+                "檢查 \(.applicationName) 記錄"
             ],
-            shortTitle: "開始記錄",
-            systemImageName: "location.fill"
-        )
-        AppShortcut(
-            intent: EnsureWatchGPSTrackingIntent(),
-            phrases: [
-                "檢查 \(.applicationName) 記錄",
-                "維持 \(.applicationName) 記錄"
-            ],
-            shortTitle: "檢查維持",
-            systemImageName: "arrow.clockwise"
-        )
-        AppShortcut(
-            intent: StopWatchGPSTrackingIntent(),
-            phrases: [
-                "停止 \(.applicationName) 記錄"
-            ],
-            shortTitle: "停止記錄",
-            systemImageName: "stop.fill"
+            shortTitle: "檢查記錄",
+            systemImageName: "applewatch.radiowaves.left.and.right"
         )
     }
 }

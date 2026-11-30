@@ -46,6 +46,8 @@ public enum BridgeCommand: String, Codable, Sendable {
     case ping
     case requestStatus
     case updateSettings
+    /// Phone verified CloudKit copy + checksum; Watch may delete these local files.
+    case confirmCloudTracks
 }
 
 /// How often the Watch should keep / send a GPS sample (seconds) during active hours.
@@ -156,6 +158,10 @@ public struct BridgeEnvelope: Codable, Sendable {
     public let status: WatchStatus?
     public let recordIntervalSeconds: Int?
     public let quietHours: QuietHoursSchedule?
+    /// fileNames the phone verified in CloudKit (checksum OK) — Watch should delete local copies.
+    public let confirmedTrackFileNames: [String]?
+    /// fileNames Watch confirms are gone locally (ack for confirmCloudTracks).
+    public let deletedTrackFileNames: [String]?
     public let sentAt: Date
 
     public init(
@@ -165,6 +171,8 @@ public struct BridgeEnvelope: Codable, Sendable {
         status: WatchStatus? = nil,
         recordIntervalSeconds: Int? = nil,
         quietHours: QuietHoursSchedule? = nil,
+        confirmedTrackFileNames: [String]? = nil,
+        deletedTrackFileNames: [String]? = nil,
         sentAt: Date = Date()
     ) {
         self.kind = kind
@@ -173,6 +181,8 @@ public struct BridgeEnvelope: Codable, Sendable {
         self.status = status
         self.recordIntervalSeconds = recordIntervalSeconds
         self.quietHours = quietHours
+        self.confirmedTrackFileNames = confirmedTrackFileNames
+        self.deletedTrackFileNames = deletedTrackFileNames
         self.sentAt = sentAt
     }
 }
@@ -184,8 +194,16 @@ public struct WatchStatus: Codable, Sendable, Equatable {
     public var lastAccuracy: Double?
     public var workoutActive: Bool
     public var watchReachableNote: String?
-    /// Points queued on Watch awaiting WatchConnectivity delivery (offline catch-up).
+    /// Legacy: previously estimated pending *points*; phone UI no longer shows live point counts.
     public var pendingUploadCount: Int
+    /// Sealed GPX files not yet uploaded to CloudKit.
+    public var pendingUploadFileCount: Int
+    /// Uploaded to CloudKit, waiting for phone confirm + local delete.
+    public var awaitingPhoneConfirmFileCount: Int
+    /// Latest CloudKit / transmit error from the Watch (shown on iPhone when connected).
+    public var cloudError: String?
+    /// Short transmit outcome line from Watch「立刻傳送」.
+    public var transmitStatus: String?
 
     public init(
         isTracking: Bool = false,
@@ -194,7 +212,11 @@ public struct WatchStatus: Codable, Sendable, Equatable {
         lastAccuracy: Double? = nil,
         workoutActive: Bool = false,
         watchReachableNote: String? = nil,
-        pendingUploadCount: Int = 0
+        pendingUploadCount: Int = 0,
+        pendingUploadFileCount: Int = 0,
+        awaitingPhoneConfirmFileCount: Int = 0,
+        cloudError: String? = nil,
+        transmitStatus: String? = nil
     ) {
         self.isTracking = isTracking
         self.authorization = authorization
@@ -203,11 +225,17 @@ public struct WatchStatus: Codable, Sendable, Equatable {
         self.workoutActive = workoutActive
         self.watchReachableNote = watchReachableNote
         self.pendingUploadCount = max(0, pendingUploadCount)
+        self.pendingUploadFileCount = max(0, pendingUploadFileCount)
+        self.awaitingPhoneConfirmFileCount = max(0, awaitingPhoneConfirmFileCount)
+        self.cloudError = cloudError
+        self.transmitStatus = transmitStatus
     }
 
     enum CodingKeys: String, CodingKey {
         case isTracking, authorization, lastFixAt, lastAccuracy
         case workoutActive, watchReachableNote, pendingUploadCount
+        case pendingUploadFileCount, awaitingPhoneConfirmFileCount
+        case cloudError, transmitStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -219,6 +247,13 @@ public struct WatchStatus: Codable, Sendable, Equatable {
         workoutActive = try c.decodeIfPresent(Bool.self, forKey: .workoutActive) ?? false
         watchReachableNote = try c.decodeIfPresent(String.self, forKey: .watchReachableNote)
         pendingUploadCount = max(0, try c.decodeIfPresent(Int.self, forKey: .pendingUploadCount) ?? 0)
+        pendingUploadFileCount = max(0, try c.decodeIfPresent(Int.self, forKey: .pendingUploadFileCount) ?? 0)
+        awaitingPhoneConfirmFileCount = max(
+            0,
+            try c.decodeIfPresent(Int.self, forKey: .awaitingPhoneConfirmFileCount) ?? 0
+        )
+        cloudError = try c.decodeIfPresent(String.self, forKey: .cloudError)
+        transmitStatus = try c.decodeIfPresent(String.self, forKey: .transmitStatus)
     }
 }
 

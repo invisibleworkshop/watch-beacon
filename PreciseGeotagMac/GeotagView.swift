@@ -20,7 +20,7 @@ struct GeotagView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("精確定位 · 照片 Geotag")
                 .font(.title2.bold())
-            Text("選擇 GPX／舊 JSON 軌跡與照片目錄，修正 EXIF 時區並寫入 GPS。預設為預覽；勾選「實際寫入」才會改檔。")
+            Text("選擇軌跡目錄（可先到「iCloud 軌跡」從 CloudKit 下載 GPX）與照片目錄，修正 EXIF 時區並寫入 GPS。預設為預覽；勾選「實際寫入」才會改檔。")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 

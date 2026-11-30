@@ -1,10 +1,10 @@
 import Foundation
-import HealthKit
+import UIKit
 import WatchConnectivity
 
-/// Receives GPS from the Watch companion and can wake the Watch app via HealthKit.
-/// Intentionally NOT an NSObject subclass — combining NSObject + ObservableObject breaks SwiftUI updates
-/// (Live Activity can keep rising while the Shortcuts-opened window stays frozen).
+/// Phone observes Watch recording over WatchConnectivity; tracks live in CloudKit (Watch uploads).
+/// Does **not** start/stop/wake the Watch — user controls recording on the Watch.
+/// Intentionally NOT an NSObject subclass — combining NSObject + ObservableObject breaks SwiftUI updates.
 @MainActor
 final class PhoneSessionManager: ObservableObject {
     static let shared = PhoneSessionManager()
@@ -18,7 +18,12 @@ final class PhoneSessionManager: ObservableObject {
     /// Last time we got a WC payload while reachable (or a fresh status reply).
     @Published private(set) var lastCompanionContactAt: Date?
     @Published private(set) var watchStatus = WatchStatus()
+    /// Mirrored from Watch status — CloudKit /「立刻傳送」errors while WC is live.
+    @Published private(set) var watchCloudError: String?
+    @Published private(set) var watchTransmitStatus: String?
     @Published private(set) var lastReceivedAt: Date?
+    /// Last live WatchConnectivity contact (status/ack/points). Used for heartbeat while tracks use CloudKit.
+    @Published private(set) var lastWatchContactAt: Date?
     @Published private(set) var isExpectingTracking = false
     /// When the phone began expecting Watch GPS (used so we don't treat "no points yet" as stale).
     @Published private(set) var expectingSince: Date?
@@ -32,7 +37,6 @@ final class PhoneSessionManager: ObservableObject {
     static let freshPointThreshold: TimeInterval = 60
 
     fileprivate let session: WCSession?
-    private let healthStore = HKHealthStore()
     private let recorder = LocationRecorder.shared
     private let wcBridge = PhoneWCSessionBridge()
 
@@ -57,15 +61,11 @@ final class PhoneSessionManager: ObservableObject {
         reconcileAfterLaunch()
     }
 
-    /// Shortcuts may open a second UI scene while an existing session keeps updating Live Activity.
     private func reconcileAfterLaunch() {
         recorder.prepareStorage()
         if isExpectingTracking {
-            let stale = !hasFreshPoints
-            refreshLiveActivity(isStale: stale)
             reconcileProgressWithReality(allowBusyOverride: true)
-        } else if TrackingLiveActivityController.shared.orphanSnapshot != nil {
-            TrackingLiveActivityController.shared.end()
+        } else {
             progress = .idle
         }
         bumpUI()
@@ -87,23 +87,17 @@ final class PhoneSessionManager: ObservableObject {
         var line: String {
             switch self {
             case .idle:
-                return "待命"
+                return "待命（請在手錶上開始／停止記錄）"
             case .activatingConnectivity:
                 return "正在啟用 WatchConnectivity…"
-            case .requestingHealthPermission:
-                return "正在請求健康／運動權限…"
-            case .wakingWatch:
-                return "正在喚醒手錶 App…"
-            case .startingWatchTracking:
-                return "已喚醒，正在請手錶開始定位…"
+            case .requestingHealthPermission, .wakingWatch, .startingWatchTracking, .staleRewaking:
+                return "正在查詢手錶狀態…"
             case .waitingForFirstFix:
-                return "等待手錶第一筆 GPS（戶外通常數秒～十幾秒）…"
+                return "已確認手錶記錄中，等待狀態回報…"
             case .receiving:
-                return "記錄中，持續接收手錶點位"
+                return "手錶運作中"
             case .expectingNoSignal:
-                return "手機仍在記錄，但已久未收到手錶點位（手錶可能未開或需重裝 Companion）"
-            case .staleRewaking:
-                return "訊號中斷，正在重新喚醒手錶…"
+                return "先前手錶在記錄，但已久未收到狀態（請檢查手錶）"
             case .failed(let message):
                 return message
             }
@@ -124,6 +118,17 @@ final class PhoneSessionManager: ObservableObject {
         return Date().timeIntervalSince(lastReceivedAt) < Self.freshPointThreshold
     }
 
+    /// Watch still answering control-plane messages (CloudKit carries the track bytes).
+    var hasFreshWatchContact: Bool {
+        guard let lastWatchContactAt else { return false }
+        return Date().timeIntervalSince(lastWatchContactAt) < Self.freshPointThreshold
+    }
+
+    /// Reference for stale monitoring: prefer WC heartbeat, then last GPS ingest.
+    var signalReferenceDate: Date? {
+        [lastWatchContactAt, lastReceivedAt].compactMap { $0 }.max()
+    }
+
     /// Align progress / Watch-tracking UI with live WC + recent points (not persisted history alone).
     func reconcileProgressWithReality(allowBusyOverride: Bool = false) {
         guard isExpectingTracking else {
@@ -142,9 +147,9 @@ final class PhoneSessionManager: ObservableObject {
             }
         }
 
-        if hasFreshPoints {
+        if hasFreshPoints || hasFreshWatchContact {
             setProgress(.receiving)
-        } else if lastReceivedAt == nil {
+        } else if signalReferenceDate == nil {
             setProgress(.waitingForFirstFix)
         } else {
             setProgress(.expectingNoSignal)
@@ -160,80 +165,125 @@ final class PhoneSessionManager: ObservableObject {
         watchStatus = status
     }
 
-    enum EnsureTrackingResult {
-        case idle
-        case healthy
-        case rewoke(success: Bool)
-    }
+    /// Result of asking the Watch whether it is actively recording.
+    enum WatchRecordingCheckResult: Equatable {
+        case recording
+        case notRecording
+        case unreachable
+        case notPaired
+        case companionMissing
+        case connectivityFailed(String)
 
-    func ensureTrackingHealthy(staleThreshold: TimeInterval = 60) async -> EnsureTrackingResult {
-        guard isExpectingTracking else {
-            setProgress(.idle)
-            return .idle
+        var isOK: Bool {
+            if case .recording = self { return true }
+            return false
         }
 
-        _ = await prepareForWatchConnectivity()
-        refreshLiveActivity(isStale: false)
-
-        let reference = lastReceivedAt ?? expectingSince ?? .distantPast
-        let elapsed = Date().timeIntervalSince(reference)
-        if elapsed < staleThreshold {
-            await pingWatch()
-            reconcileProgressWithReality(allowBusyOverride: true)
-            return .healthy
+        var alertTitle: String {
+            switch self {
+            case .recording: return "手錶記錄中"
+            case .notRecording: return "手錶未在記錄"
+            case .unreachable: return "無法連線手錶"
+            case .notPaired: return "未配對手錶"
+            case .companionMissing: return "找不到手錶 App"
+            case .connectivityFailed: return "連線檢查失敗"
+            }
         }
 
-        setProgress(.staleRewaking)
-        let ok = await wakeWatchAndStartTracking(notifyOnFailure: true)
-        return .rewoke(success: ok)
+        var alertMessage: String {
+            switch self {
+            case .recording:
+                return "手錶回報正在定位記錄中。"
+            case .notRecording:
+                return "手錶可連線，但目前未在記錄。請在手錶上打開「精確定位」並按下開始。"
+            case .unreachable:
+                return "手錶未回應狀態查詢。請確認手錶已解鎖、Companion 已安裝，並靠近 iPhone。"
+            case .notPaired:
+                return "此 iPhone 尚未配對 Apple Watch。"
+            case .companionMissing:
+                return "系統回報手錶未安裝「精確定位」。請在手錶上安裝 Companion App。"
+            case .connectivityFailed(let detail):
+                return detail
+            }
+        }
     }
 
+    /// Ping Watch and classify recording / connectivity. Starts phone-side monitoring only when Watch is tracking.
+    ///
+    /// Only a **live** status reply in this call may return `.recording`. Cached `watchStatus.isTracking`
+    /// is ignored — background Shortcuts often get no WC reply and previously reported false OK.
+    /// Does not run CloudKit (callers that need verify should sync after handling the result / notification).
     @discardableResult
-    func wakeWatchAndStartTracking(notifyOnFailure: Bool = true) async -> Bool {
+    func checkWatchRecordingStatus(waitForReply: TimeInterval = 2.5) async -> WatchRecordingCheckResult {
+        lastError = nil
+        guard await prepareForWatchConnectivity() else {
+            let detail = lastError ?? "WatchConnectivity 尚未啟用"
+            setProgress(.failed(detail))
+            return .connectivityFailed(detail)
+        }
+
+        refreshWatchConnectivityState()
+        if !isWatchPaired {
+            endMonitoringWatchRecording()
+            return .notPaired
+        }
+        if !isWatchAppInstalled && !isReachable {
+            endMonitoringWatchRecording()
+            return .companionMissing
+        }
+
+        let contactBefore = lastWatchContactAt
+        sendCommand(.requestStatus)
+        sendCommand(.ping)
+
+        let deadline = Date().addingTimeInterval(waitForReply)
+        while Date() < deadline {
+            if lastWatchContactAt != contactBefore { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        let gotFreshContact = lastWatchContactAt != contactBefore
+        if gotFreshContact {
+            if watchStatus.isTracking {
+                beginMonitoringWatchRecording()
+                reconcileProgressWithReality(allowBusyOverride: true)
+                return .recording
+            }
+            endMonitoringWatchRecording()
+            setProgress(.idle)
+            return .notRecording
+        }
+
+        // No live reply this check — do not trust in-memory isTracking (common when automation
+        // wakes a warm process after the Watch stopped without pushing status).
+        setProgress(.expectingNoSignal)
+        return .unreachable
+    }
+
+    /// Shortcuts / BG refresh: verify Watch is recording (no HealthKit wake).
+    @discardableResult
+    func ensureTrackingHealthy(staleThreshold: TimeInterval = 60) async -> WatchRecordingCheckResult {
+        _ = staleThreshold
+        return await checkWatchRecordingStatus()
+    }
+
+    func beginMonitoringWatchRecording() {
         isExpectingTracking = true
         if expectingSince == nil {
             expectingSince = Date()
         }
         persistExpectation()
-        lastError = nil
-        var wakeSucceeded = true
-
-        _ = await prepareForWatchConnectivity()
-
-        setProgress(.requestingHealthPermission)
-        do {
-            try await requestHealthAuthorization()
-            setProgress(.wakingWatch)
-            let configuration = HKWorkoutConfiguration()
-            configuration.activityType = .walking
-            configuration.locationType = .outdoor
-            try await healthStore.startWatchApp(toHandle: configuration)
-        } catch {
-            wakeSucceeded = false
-            let message = "無法喚醒手錶：\(error.localizedDescription)"
-            lastError = message
-            setProgress(.failed(message))
-            if notifyOnFailure {
-                NotificationManager.shared.notifyWatchWakeFailed(message: message)
-            }
-        }
-
-        if wakeSucceeded {
-            setProgress(.startingWatchTracking)
-        }
-        sendCommand(.startTracking)
-        sendCommand(.requestStatus)
-        refreshLiveActivity(isStale: !hasFreshPoints)
-        if wakeSucceeded {
-            // Only "receiving" if points are actually fresh — not leftover lastReceivedAt from yesterday.
-            reconcileProgressWithReality(allowBusyOverride: true)
-        }
+        BackgroundRefreshCoordinator.scheduleIfNeeded()
         bumpUI()
-        return wakeSucceeded
     }
 
-    func noteStaleRewaking() {
-        setProgress(.staleRewaking)
+    func endMonitoringWatchRecording() {
+        guard isExpectingTracking else { return }
+        isExpectingTracking = false
+        expectingSince = nil
+        persistExpectation()
+        BackgroundRefreshCoordinator.scheduleIfNeeded()
+        bumpUI()
     }
 
     private func setProgress(_ value: ConnectionProgress) {
@@ -243,13 +293,11 @@ final class PhoneSessionManager: ObservableObject {
 
     /// Called when the (single) UI becomes active — including Shortcuts「打開 App」.
     /// Prefer that over「打開 URL」, which is what spawned a second window on this app.
-    func handleSceneBecameActive() async {
-        _ = await prepareForWatchConnectivity()
-        if isExpectingTracking {
-            // Opening the app is enough to keep phone-side recording healthy.
-            _ = await ensureTrackingHealthy()
-        }
+    @discardableResult
+    func handleSceneBecameActive() async -> WatchRecordingCheckResult {
+        let result = await checkWatchRecordingStatus()
         bumpUI()
+        return result
     }
 
     @discardableResult
@@ -289,27 +337,11 @@ final class PhoneSessionManager: ObservableObject {
         handleIncoming(context, source: .staleApplicationContext)
     }
 
+    /// Legacy no-op stop for old Shortcuts/URLs — phone no longer stops the Watch.
     func stopTrackingOnWatch() {
-        isExpectingTracking = false
-        expectingSince = nil
-        persistExpectation()
-        sendCommand(.stopTracking)
+        endMonitoringWatchRecording()
         clearOptimisticWatchTracking()
-        TrackingLiveActivityController.shared.end()
         setProgress(.idle)
-    }
-
-    func refreshLiveActivity(isStale: Bool) {
-        guard isExpectingTracking else {
-            TrackingLiveActivityController.shared.end()
-            return
-        }
-        TrackingLiveActivityController.shared.startOrUpdate(
-            pointCount: recorder.totalPointsRecorded,
-            lastAccuracy: watchStatus.lastAccuracy,
-            isStale: isStale,
-            lastFixAt: lastReceivedAt
-        )
     }
 
     func pingWatch() async {
@@ -383,16 +415,20 @@ final class PhoneSessionManager: ObservableObject {
         defaults.set(lastReceivedAt, forKey: PersistenceKey.lastReceivedAt)
     }
 
-    private func requestHealthAuthorization() async throws {
-        let types: Set<HKSampleType> = [HKObjectType.workoutType()]
-        try await healthStore.requestAuthorization(toShare: types, read: types)
-    }
-
     func pushSettingsToWatch() {
         sendCommand(.updateSettings)
     }
 
-    fileprivate func sendCommand(_ command: BridgeCommand) {
+    /// After CloudKit checksum verification — authorize Watch to delete matching local GPX files.
+    func confirmTracksToWatch(fileNames: [String]) {
+        guard !fileNames.isEmpty else { return }
+        sendCommand(.confirmCloudTracks, confirmedTrackFileNames: fileNames)
+    }
+
+    fileprivate func sendCommand(
+        _ command: BridgeCommand,
+        confirmedTrackFileNames: [String]? = nil
+    ) {
         guard let session, session.activationState == .activated else {
             lastError = "WatchConnectivity 尚未啟用"
             bumpUI()
@@ -404,7 +440,8 @@ final class PhoneSessionManager: ObservableObject {
             kind: .command,
             command: command,
             recordIntervalSeconds: settings.recordInterval.rawValue,
-            quietHours: settings.quietHours
+            quietHours: settings.quietHours,
+            confirmedTrackFileNames: confirmedTrackFileNames
         )
         do {
             let data = try JSONEncoder().encode(envelope)
@@ -418,17 +455,26 @@ final class PhoneSessionManager: ObservableObject {
                     }
                 }, errorHandler: { [weak self] _ in
                     Task { @MainActor in
-                        // Realtime failed; background transfer still delivers — don't latch sticky WC noise.
-                        self?.session?.transferUserInfo(payload)
                         self?.lastError = nil
                         self?.bumpUI()
                     }
                 })
-            } else {
-                session.transferUserInfo(payload)
-                try? session.updateApplicationContext(payload)
-                lastError = nil
             }
+            // Queue userInfo whenever sendMessage may be dropped (Watch suspended / automation wake)
+            // or for confirms. Watch handlers are idempotent.
+            let needsQueuedDelivery =
+                command == .confirmCloudTracks
+                || command == .requestStatus
+                || command == .ping
+                || !session.isReachable
+            if needsQueuedDelivery {
+                session.transferUserInfo(payload)
+            }
+            if !session.isReachable, command != .confirmCloudTracks {
+                // Avoid stamping confirm lists into applicationContext (sticky / replace-only).
+                try? session.updateApplicationContext(payload)
+            }
+            lastError = nil
         } catch {
             lastError = error.localizedDescription
             bumpUI()
@@ -440,16 +486,25 @@ final class PhoneSessionManager: ObservableObject {
               let envelope = try? JSONDecoder().decode(BridgeEnvelope.self, from: data)
         else { return }
 
+        // Background WC wakes are short — finish GPX write before suspension.
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "WatchGPS.incoming") 
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
+
         noteWatchCommunication(source: source)
 
         switch envelope.kind {
         case .points:
-            // Points in leftover applicationContext must not fake a live recording session.
+            // Legacy WC point path (pre–CloudKit). Still accepted; primary track path is CloudKit.
             guard source == .liveMessage else { return }
             guard isExpectingTracking else { return }
             guard let points = envelope.points, !points.isEmpty else { return }
 
             lastReceivedAt = Date()
+            lastWatchContactAt = Date()
             lastCompanionContactAt = Date()
             lastError = nil
             persistExpectation()
@@ -462,19 +517,45 @@ final class PhoneSessionManager: ObservableObject {
                 status.lastAccuracy = latest.horizontalAccuracy
                 watchStatus = status
             }
-            refreshLiveActivity(isStale: false)
             setProgress(.receiving)
-        case .status:
+            case .status:
             guard source == .liveMessage else { return }
             if let status = envelope.status {
                 watchStatus = status
-                if isReachable || isWatchAppInstalled {
-                    lastCompanionContactAt = Date()
+                watchCloudError = status.cloudError
+                watchTransmitStatus = status.transmitStatus
+                lastWatchContactAt = Date()
+                lastCompanionContactAt = Date()
+                if status.isTracking {
+                    beginMonitoringWatchRecording()
+                    // Heartbeat: watch reports a recent fix while tracking → treat as healthy signal.
+                    if let fix = status.lastFixAt,
+                       Date().timeIntervalSince(fix) < Self.freshPointThreshold * 3 {
+                        lastReceivedAt = Date()
+                        persistExpectation()
+                        setProgress(.receiving)
+                    }
+                } else if isExpectingTracking {
+                    endMonitoringWatchRecording()
+                    setProgress(.idle)
                 }
                 bumpUI()
             }
             reconcileProgressWithReality()
-        case .ack, .command:
+        case .ack:
+            if source == .liveMessage {
+                lastWatchContactAt = Date()
+                if envelope.command == .confirmCloudTracks,
+                   let deleted = envelope.deletedTrackFileNames,
+                   !deleted.isEmpty
+                {
+                    Task {
+                        await CloudKitTrackSync.shared.markWatchDeleted(fileNames: deleted)
+                    }
+                }
+                bumpUI()
+            }
+        case .command:
             break
         }
     }

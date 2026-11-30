@@ -1,13 +1,12 @@
 import SwiftUI
 
 /// Same pattern as 方圓記帳 (LedgerApp): SwiftUI `@main` + `WindowGroup`.
-/// Custom URL + UIKit SceneDelegate was causing Shortcuts to spawn a second window
-/// while Live Activity kept updating the first.
+/// Prefer Shortcuts App Intent over「打開 URL」to avoid a second window.
 @main
 struct WatchGPSBridgeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var monitor = StaleSignalMonitor()
+    @ObservedObject private var monitor = StaleSignalMonitor.shared
 
     var body: some Scene {
         WindowGroup {
@@ -21,9 +20,19 @@ struct WatchGPSBridgeApp: App {
                     URLRouter.handle(url)
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    guard phase == .active else { return }
-                    Task {
-                        await PhoneSessionManager.shared.handleSceneBecameActive()
+                    switch phase {
+                    case .active:
+                        // Do not evaluate stale wall-clock here — sleep looks like “no signal”.
+                        StaleSignalMonitor.shared.noteAppWillEnterForeground()
+                        Task {
+                            await CloudKitTrackSync.shared.syncNow()
+                            BackgroundRefreshCoordinator.scheduleIfNeeded()
+                        }
+                    case .background:
+                        StaleSignalMonitor.shared.noteAppEnteredBackground()
+                        BackgroundRefreshCoordinator.scheduleIfNeeded()
+                    default:
+                        break
                     }
                 }
         }

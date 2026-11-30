@@ -37,11 +37,15 @@ final class LocationRecorder: ObservableObject {
     var points: [GPSPoint] { recentPoints }
 
     private init() {
+        totalPointsRecorded = UserDefaults.standard.integer(forKey: PersistenceKey.totalPoints)
         resolveStorageDirectory()
         if !resumeOpenFileIfPossible() {
             startNewFile()
         }
-        recalculateTotalsFromDisk()
+        // Never fully decode every track on the main thread during launch — that caused
+        // 0x8BADF00D scene-create watchdog kills when Shortcuts opened the app in background.
+        refreshFileCountsLightweight()
+        scheduleBackgroundTotalsReconcile()
         if !isUsingiCloud {
             scheduleiCloudRetry()
         }
@@ -69,7 +73,8 @@ final class LocationRecorder: ObservableObject {
                 startNewFile()
             }
         }
-        recalculateTotalsFromDisk()
+        refreshFileCountsLightweight()
+        scheduleBackgroundTotalsReconcile()
     }
 
     func append(_ batch: [GPSPoint]) {
@@ -226,11 +231,12 @@ final class LocationRecorder: ObservableObject {
         currentFilePointCount = points.count
         recentPoints = Array(points.suffix(40))
         UserDefaults.standard.set(currentFileName, forKey: PersistenceKey.activeFileName)
-        persistCurrentFile()
+        // Do not rewrite the whole GPX on every cold start — that blocked scene-create.
         return true
     }
 
-    private func recalculateTotalsFromDisk() {
+    /// Directory listing only — no GPX parsing.
+    private func refreshFileCountsLightweight() {
         guard let tracksDirectory,
               let files = try? FileManager.default.contentsOfDirectory(
                 at: tracksDirectory,
@@ -239,27 +245,77 @@ final class LocationRecorder: ObservableObject {
               )
         else { return }
 
+        let trackFiles = files.filter {
+            let ext = $0.pathExtension.lowercased()
+            return ext == "gpx" || ext == "json"
+        }
+        completedFileCount = trackFiles.reduce(0) { count, url in
+            url.lastPathComponent == currentFileName ? count : count + 1
+        }
+    }
+
+    private func scheduleBackgroundTotalsReconcile() {
+        guard let tracksDirectory else { return }
+        let directory = tracksDirectory
+        let activeName = currentFileName
+        Task.detached(priority: .utility) {
+            let totals = Self.reconcileTotalsOffMain(directory: directory, activeFileName: activeName)
+            await MainActor.run {
+                self.totalPointsRecorded = totals.total
+                self.completedFileCount = totals.completed
+                UserDefaults.standard.set(totals.total, forKey: PersistenceKey.totalPoints)
+            }
+        }
+    }
+
+    /// Count points without building GPSPoint arrays (regex decode was OOM / watchdog on launch).
+    private nonisolated static func reconcileTotalsOffMain(
+        directory: URL,
+        activeFileName: String?
+    ) -> (total: Int, completed: Int) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return (0, 0) }
+
         var total = 0
         var completed = 0
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
         for url in files {
             let ext = url.pathExtension.lowercased()
             let count: Int?
-            if ext == "gpx" {
-                count = (try? GPXCodec.decode(data: Data(contentsOf: url)))?.count
-            } else if ext == "json" {
-                count = (try? decoder.decode(TrackChunkFile.self, from: Data(contentsOf: url)))?.points.count
-            } else {
+            switch ext {
+            case "gpx":
+                if let data = try? Data(contentsOf: url) {
+                    count = GPXCodec.countTrackPoints(in: data)
+                } else {
+                    count = nil
+                }
+            case "json":
+                // Prefer cheap key peek; fall back to decode only for legacy files.
+                if let data = try? Data(contentsOf: url),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let pointCount = obj["pointCount"] as? Int {
+                    count = pointCount
+                } else if let data = try? Data(contentsOf: url),
+                          let document = try? decoder.decode(TrackChunkFile.self, from: data) {
+                    count = document.points.count
+                } else {
+                    count = nil
+                }
+            default:
                 count = nil
             }
             guard let count else { continue }
             total += count
-            if url.lastPathComponent != currentFileName {
+            if url.lastPathComponent != activeFileName {
                 completed += 1
             }
         }
-        totalPointsRecorded = total
-        completedFileCount = completed
-        UserDefaults.standard.set(totalPointsRecorded, forKey: PersistenceKey.totalPoints)
+        return (total, completed)
     }
 
     private func startNewFile() {
@@ -282,7 +338,6 @@ final class LocationRecorder: ObservableObject {
         persistCurrentFile()
         completedFileCount += 1
         startNewFile()
-        recalculateTotalsFromDisk()
     }
 
     private func persistCurrentFile() {

@@ -8,19 +8,11 @@ enum URLRouter {
         let session = PhoneSessionManager.shared
         let host = (url.host ?? url.path).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         switch host {
-        case "start", "open":
-            Task { await session.wakeWatchAndStartTracking() }
-        case "ensure", "maintain", "check":
-            Task {
-                _ = await session.prepareForWatchConnectivity()
-                await session.ensureTrackingHealthy()
-            }
-        case "stop":
-            session.stopTrackingOnWatch()
-        case "status":
-            Task { await session.pingWatch() }
+        case "start", "open", "ensure", "maintain", "check", "status", "stop":
+            // All routes only check Watch recording — phone no longer wakes/starts/stops the Watch.
+            Task { _ = await session.checkWatchRecordingStatus() }
         default:
-            Task { await session.wakeWatchAndStartTracking() }
+            Task { _ = await session.checkWatchRecordingStatus() }
         }
     }
 }
