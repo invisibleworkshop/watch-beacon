@@ -31,15 +31,20 @@ final class CloudKitTracksStore: ObservableObject {
             // Sort client-side by custom `createdAt`. Do not sort on system creationDate /
             // createdTimestamp unless Console has a Sortable index (error: "_createTime is not sortable").
             let query = CKQuery(recordType: CloudKitTracks.recordType, predicate: NSPredicate(value: true))
-            let (results, _) = try await database.records(
+            // List metadata only; download(_:) fetches the GPX asset on demand.
+            let records = try await CloudKitRecordPaging.fetchAllRecords(
                 matching: query,
-                inZoneWith: nil,
-                desiredKeys: nil,
-                resultsLimit: 200
+                from: database,
+                desiredKeys: [
+                    CloudKitTracks.Field.fileName.rawValue,
+                    CloudKitTracks.Field.createdAt.rawValue,
+                    CloudKitTracks.Field.pointCount.rawValue,
+                    CloudKitTracks.Field.checksumSHA256.rawValue,
+                    CloudKitTracks.Field.watchDeletedAt.rawValue,
+                ]
             )
             var next: [CloudTrackItem] = []
-            for (_, result) in results {
-                guard let record = try? result.get() else { continue }
+            for record in records {
                 let fileName = (record[CloudKitTracks.Field.fileName.rawValue] as? String)
                     ?? record.recordID.recordName
                 let created = record[CloudKitTracks.Field.createdAt.rawValue] as? Date

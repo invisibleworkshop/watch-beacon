@@ -41,23 +41,34 @@ final class CloudKitTrackSync: ObservableObject {
             var verifiedNew = 0
 
             let query = CKQuery(recordType: CloudKitTracks.recordType, predicate: NSPredicate(value: true))
-            let (results, _) = try await database.records(
+            // Metadata only — GPX assets are fetched per unverified record so paging the
+            // full history does not download every historical track on each sync.
+            let listed = try await CloudKitRecordPaging.fetchAllRecords(
                 matching: query,
-                inZoneWith: nil,
-                desiredKeys: nil,
-                resultsLimit: 100
+                from: database,
+                desiredKeys: [
+                    CloudKitTracks.Field.fileName.rawValue,
+                    CloudKitTracks.Field.createdAt.rawValue,
+                    CloudKitTracks.Field.checksumSHA256.rawValue,
+                    CloudKitTracks.Field.watchDeletedAt.rawValue,
+                ]
             )
-            let ordered = results.sorted { lhs, rhs in
-                let l = (try? lhs.1.get())?[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
-                let r = (try? rhs.1.get())?[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
+            let ordered = listed.sorted { lhs, rhs in
+                let l = lhs[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
+                let r = rhs[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
                 return l < r
             }
 
-            for (_, result) in ordered {
-                guard let record = try? result.get() else { continue }
-
+            for listedRecord in ordered {
                 // Watch already ACKed local delete — do not re-send confirm.
-                if record[CloudKitTracks.Field.watchDeletedAt.rawValue] as? Date != nil {
+                if listedRecord[CloudKitTracks.Field.watchDeletedAt.rawValue] as? Date != nil {
+                    continue
+                }
+
+                let record: CKRecord
+                do {
+                    record = try await database.record(for: listedRecord.recordID)
+                } catch {
                     continue
                 }
 
