@@ -50,6 +50,17 @@ final class WatchSessionManager: NSObject, ObservableObject {
         startCloudTimerIfNeeded()
     }
 
+    /// Watch UI「停止」: end GPS, seal the active GPX, and upload. Phone no longer sends stopTracking.
+    func stopTrackingAndSeal() {
+        locationManager?.stopTracking()
+        archive.sealActiveIfHasPoints()
+        refreshPendingCount()
+        cloud.scheduleUploadSoon()
+        if let locationManager {
+            sendStatus(enriched(locationManager.currentStatus()))
+        }
+    }
+
     /// Seal the in-progress file (if any) and upload all pending GPX to CloudKit now.
     func transmitNow() async {
         lastTransmitSucceeded = false
