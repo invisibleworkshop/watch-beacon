@@ -158,13 +158,29 @@ final class WatchTrackArchive: ObservableObject {
     }
 
     private func startNewActiveFile() {
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let name = "watch-\(stamp).gpx"
+        let name = uniqueTrackFileName()
         let meta = WatchTrackFileMeta(fileName: name, createdAt: Date(), pointCount: 0, isActive: true)
         metas.append(meta)
         activePoints = []
         persistActiveFile()
         saveManifest()
+    }
+
+    /// Second-resolution stamps collide when two files start in the same UTC second
+    /// (legacy queue ingest, seal +「立刻傳送」, or relaunch). A suffix keeps GPX paths unique
+    /// so a new active file cannot overwrite a just-sealed track.
+    private func uniqueTrackFileName(at date: Date = Date()) -> String {
+        let stamp = ISO8601DateFormatter().string(from: date).replacingOccurrences(of: ":", with: "-")
+        for _ in 0..<8 {
+            let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+            let name = "watch-\(stamp)-\(suffix).gpx"
+            let url = folder.appendingPathComponent(name)
+            if !metas.contains(where: { $0.fileName == name }),
+               !FileManager.default.fileExists(atPath: url.path) {
+                return name
+            }
+        }
+        return "watch-\(stamp)-\(UUID().uuidString.lowercased()).gpx"
     }
 
     private func sealActiveFile() {
