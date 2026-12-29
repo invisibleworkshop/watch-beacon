@@ -52,24 +52,44 @@ struct FixedOffsetTZ: Hashable, Identifiable {
     }
 }
 
-enum GeotagMode: String, CaseIterable, Identifiable {
-    case retag
-    case convert
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .retag: return "保持牆上時間，改套目標時區"
-        case .convert: return "同一瞬間換算到目標時區"
-        }
-    }
-}
-
-struct TrackPointLite: Equatable {
+struct TrackPointLite: Equatable, Sendable {
     var timestamp: Date
     var latitude: Double
     var longitude: Double
     var altitude: Double
     var horizontalAccuracy: Double
+}
+
+enum GeotagMatchMode: String, CaseIterable, Identifiable {
+    case withinMaxDelta
+    case bracketRegardlessOfDelta
+    case mapPin
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .withinMaxDelta: return "依最大時間差插點"
+        case .bracketRegardlessOfDelta: return "不論時間差，取前後兩點插點"
+        case .mapPin: return "指定地圖地點"
+        }
+    }
+}
+
+/// EXIF wall clock plus optional camera offset (`OffsetTimeOriginal`).
+struct PhotoCaptureStamp: Hashable {
+    var wall: DateComponents
+    var offsetSeconds: Int?
+
+    var offsetLabel: String? {
+        guard let offsetSeconds else { return nil }
+        let sign = offsetSeconds >= 0 ? "+" : "-"
+        let absSec = abs(offsetSeconds)
+        let h = absSec / 3600
+        let m = (absSec % 3600) / 60
+        if m == 0 { return String(format: "GMT%@%d", sign, h) }
+        return String(format: "GMT%@%d:%02d", sign, h, m)
+    }
 }
 
 enum GeotagError: LocalizedError {
@@ -158,60 +178,124 @@ enum GeotagEngine {
     static func processPhotos(
         tracksDir: URL,
         photosDir: URL,
-        sourceTZ: FixedOffsetTZ,
-        targetTZ: FixedOffsetTZ,
-        mode: GeotagMode,
         maxDeltaSeconds: Int,
         recursive: Bool,
         write: Bool,
-        requireGPS: Bool,
         log: (String) -> Void
     ) throws -> (matched: Int, skipped: Int, failed: Int) {
         let tracks = try loadTracks(from: tracksDir)
-        log("已載入 \(tracks.count) 個軌跡點")
         let photos = iterPhotos(in: photosDir, recursive: recursive)
+        return processPhotos(
+            tracks: tracks,
+            photos: photos,
+            maxDeltaSeconds: maxDeltaSeconds,
+            matchMode: .withinMaxDelta,
+            write: write,
+            log: log
+        )
+    }
+
+    static func trackPoints(from gps: [GPSPoint]) -> [TrackPointLite] {
+        var points = gps.map {
+            TrackPointLite(
+                timestamp: $0.timestamp,
+                latitude: $0.latitude,
+                longitude: $0.longitude,
+                altitude: $0.altitude,
+                horizontalAccuracy: $0.horizontalAccuracy
+            )
+        }
+        points.sort { $0.timestamp < $1.timestamp }
+        var deduped: [TrackPointLite] = []
+        for p in points {
+            if let last = deduped.last, last.timestamp == p.timestamp {
+                if p.horizontalAccuracy >= 0,
+                   last.horizontalAccuracy < 0 || p.horizontalAccuracy < last.horizontalAccuracy {
+                    deduped[deduped.count - 1] = p
+                }
+                continue
+            }
+            deduped.append(p)
+        }
+        return deduped
+    }
+
+    static func processPhotos(
+        tracks: [TrackPointLite],
+        photos: [URL],
+        maxDeltaSeconds: Int,
+        matchMode: GeotagMatchMode = .withinMaxDelta,
+        fixedPoint: TrackPointLite? = nil,
+        write: Bool,
+        log: (String) -> Void
+    ) -> (matched: Int, skipped: Int, failed: Int) {
+        if matchMode == .mapPin {
+            if let fixedPoint {
+                log(String(format: "指定地點：%.5f, %.5f", fixedPoint.latitude, fixedPoint.longitude))
+            } else {
+                log("尚未指定地圖地點")
+            }
+        } else {
+            log("已載入 \(tracks.count) 個軌跡點")
+        }
         log("找到 \(photos.count) 張照片")
+        log("對點方式：\(matchMode.title)")
 
         var matched = 0
         var skipped = 0
         var failed = 0
-        let maxDelta = TimeInterval(maxDeltaSeconds)
+        let ignoreMaxDelta = matchMode == .bracketRegardlessOfDelta
+        let maxDelta = ignoreMaxDelta ? TimeInterval.greatestFiniteMagnitude : TimeInterval(maxDeltaSeconds)
 
         for photo in photos {
             do {
-                guard let wall = readWallClock(from: photo) else {
-                    log("略過（無 EXIF 時間）：\(photo.lastPathComponent)")
-                    skipped += 1
-                    continue
-                }
-                let corrected = correctTime(wall: wall, source: sourceTZ, target: targetTZ, mode: mode)
-                let utc = wallClockToUTC(wall: wall, source: sourceTZ, target: targetTZ, mode: mode)
-
-                let nearest = nearestPoint(in: tracks, whenUTC: utc, maxDelta: maxDelta)
-                if requireGPS, nearest == nil {
-                    log("略過（無對應 GPS）：\(photo.lastPathComponent)")
-                    skipped += 1
-                    continue
-                }
-
-                if write {
-                    try writeExif(
-                        to: photo,
-                        localDate: corrected,
-                        targetTZ: targetTZ,
-                        point: nearest?.point
-                    )
-                    if let nearest {
-                        log("已寫入 \(photo.lastPathComponent)（Δ \(Int(nearest.delta))s）")
-                    } else {
-                        log("已寫入時間 \(photo.lastPathComponent)（無 GPS）")
+                let stamp = readCaptureStamp(from: photo)
+                if matchMode != .mapPin {
+                    guard let stamp else {
+                        log("略過（無 EXIF 時間）：\(photo.lastPathComponent)")
+                        skipped += 1
+                        continue
                     }
+                }
+                let utc = stamp.map(captureUTC(stamp:)) ?? Date()
+
+                let match: (point: TrackPointLite, delta: TimeInterval)?
+                if matchMode == .mapPin {
+                    guard var point = fixedPoint else {
+                        log("略過（尚未指定地圖地點）：\(photo.lastPathComponent)")
+                        skipped += 1
+                        continue
+                    }
+                    point.timestamp = utc
+                    match = (point, 0)
                 } else {
-                    if let nearest {
-                        log("預覽 \(photo.lastPathComponent) → \(String(format: "%.5f,%.5f", nearest.point.latitude, nearest.point.longitude)) Δ\(Int(nearest.delta))s")
+                    match = matchedPoint(in: tracks, whenUTC: utc, maxDelta: maxDelta, ignoreMaxDelta: ignoreMaxDelta)
+                }
+
+                guard let match else {
+                    let stampText = stamp.map(describe) ?? photo.lastPathComponent
+                    let nearestAny = nearestPoint(in: tracks, whenUTC: utc, maxDelta: .greatestFiniteMagnitude)
+                    if let nearestAny {
+                        log("略過（無對應 GPS）：\(photo.lastPathComponent) 照片 \(stampText)，最近軌跡 Δ\(Int(nearestAny.delta))s")
                     } else {
-                        log("預覽 \(photo.lastPathComponent)（僅時區）")
+                        log("略過（無對應 GPS）：\(photo.lastPathComponent) 照片 \(stampText)")
                     }
+                    skipped += 1
+                    continue
+                }
+
+                let stampText = stamp.map(describe) ?? "無 EXIF 時間"
+                if write {
+                    try writeGPS(to: photo, point: match.point)
+                    if matchMode == .mapPin {
+                        log("已寫入 GPS \(photo.lastPathComponent)（\(stampText)，指定地點）")
+                    } else {
+                        log("已寫入 GPS \(photo.lastPathComponent)（\(stampText)，Δ \(Int(match.delta))s）")
+                    }
+                } else if matchMode == .mapPin {
+                    log("預覽 \(photo.lastPathComponent) \(stampText) → \(String(format: "%.5f,%.5f", match.point.latitude, match.point.longitude)) 指定地點")
+                } else {
+                    log("預覽 \(photo.lastPathComponent) \(stampText) → \(String(format: "%.5f,%.5f", match.point.latitude, match.point.longitude)) Δ\(Int(match.delta))s")
                 }
                 matched += 1
             } catch {
@@ -222,42 +306,40 @@ enum GeotagEngine {
         return (matched, skipped, failed)
     }
 
-    private static func correctTime(
-        wall: DateComponents,
-        source: FixedOffsetTZ,
-        target: FixedOffsetTZ,
-        mode: GeotagMode
-    ) -> DateComponents {
-        // Return wall-clock components to write into EXIF (local numbers).
-        switch mode {
-        case .retag:
-            return wall
-        case .convert:
-            var cal = Calendar(identifier: .gregorian)
-            cal.timeZone = source.timeZone
-            guard let absolute = cal.date(from: wall) else { return wall }
-            cal.timeZone = target.timeZone
-            return cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: absolute)
+    /// Write previously computed match coordinates without rematching.
+    static func writeStoredMatches(
+        photos: [(url: URL, point: TrackPointLite)],
+        log: (String) -> Void
+    ) -> (matched: Int, skipped: Int, failed: Int) {
+        log("寫入已對應的照片：\(photos.count) 張")
+        var matched = 0
+        var skipped = 0
+        var failed = 0
+        for item in photos {
+            do {
+                try writeGPS(to: item.url, point: item.point)
+                log("已寫入 GPS \(item.url.lastPathComponent)")
+                matched += 1
+            } catch {
+                failed += 1
+                log("失敗 \(item.url.lastPathComponent)：\(error.localizedDescription)")
+            }
         }
+        return (matched, skipped, failed)
     }
 
-    private static func wallClockToUTC(
-        wall: DateComponents,
-        source: FixedOffsetTZ,
-        target: FixedOffsetTZ,
-        mode: GeotagMode
-    ) -> Date {
+    /// Instant used to look up GPS. Prefer the photo's own EXIF offset.
+    static func captureUTC(stamp: PhotoCaptureStamp) -> Date {
         var cal = Calendar(identifier: .gregorian)
-        switch mode {
-        case .retag:
-            cal.timeZone = target.timeZone
-        case .convert:
-            cal.timeZone = source.timeZone
+        if let offset = stamp.offsetSeconds, let tz = TimeZone(secondsFromGMT: offset) {
+            cal.timeZone = tz
+        } else {
+            cal.timeZone = .current
         }
-        return cal.date(from: wall) ?? Date()
+        return cal.date(from: stamp.wall) ?? Date()
     }
 
-    private static func nearestPoint(
+    static func nearestPoint(
         in points: [TrackPointLite],
         whenUTC: Date,
         maxDelta: TimeInterval
@@ -276,7 +358,42 @@ enum GeotagEngine {
         return (best, delta)
     }
 
-    private static func readWallClock(from url: URL) -> DateComponents? {
+    /// Snap to a sample when the photo is on a point or outside the track.
+    /// Between two samples, interpolate lat/lon/alt by capture-time ratio.
+    /// `points` must already be sorted by timestamp.
+    static func matchedPoint(
+        in points: [TrackPointLite],
+        whenUTC: Date,
+        maxDelta: TimeInterval,
+        ignoreMaxDelta: Bool = false
+    ) -> (point: TrackPointLite, delta: TimeInterval)? {
+        let limit = ignoreMaxDelta ? TimeInterval.greatestFiniteMagnitude : maxDelta
+        guard let nearest = nearestPoint(in: points, whenUTC: whenUTC, maxDelta: limit) else {
+            return nil
+        }
+        guard points.count >= 2 else { return nearest }
+
+        let idx = points.firstIndex { $0.timestamp >= whenUTC } ?? points.count
+        guard idx > 0, idx < points.count else { return nearest }
+
+        let before = points[idx - 1]
+        let after = points[idx]
+        if before.timestamp == whenUTC || after.timestamp == whenUTC {
+            return nearest
+        }
+        let span = after.timestamp.timeIntervalSince(before.timestamp)
+        guard span > 0 else { return nearest }
+
+        let ratio = whenUTC.timeIntervalSince(before.timestamp) / span
+        var interpolated = before
+        interpolated.timestamp = whenUTC
+        interpolated.latitude = before.latitude + (after.latitude - before.latitude) * ratio
+        interpolated.longitude = before.longitude + (after.longitude - before.longitude) * ratio
+        interpolated.altitude = before.altitude + (after.altitude - before.altitude) * ratio
+        return (interpolated, nearest.delta)
+    }
+
+    static func readCaptureStamp(from url: URL) -> PhotoCaptureStamp? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         else { return nil }
@@ -286,8 +403,39 @@ enum GeotagEngine {
         let raw = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
             ?? (exif?[kCGImagePropertyExifDateTimeDigitized] as? String)
             ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
-        guard let raw else { return nil }
-        return parseExifDate(raw)
+        guard let raw, let wall = parseExifDate(raw) else { return nil }
+        let offsetText = (exif?[kCGImagePropertyExifOffsetTimeOriginal] as? String)
+            ?? (exif?[kCGImagePropertyExifOffsetTimeDigitized] as? String)
+            ?? (exif?[kCGImagePropertyExifOffsetTime] as? String)
+        return PhotoCaptureStamp(wall: wall, offsetSeconds: offsetText.flatMap(parseExifOffset))
+    }
+
+    static func describe(_ stamp: PhotoCaptureStamp) -> String {
+        let y = stamp.wall.year ?? 0
+        let mo = stamp.wall.month ?? 0
+        let d = stamp.wall.day ?? 0
+        let h = stamp.wall.hour ?? 0
+        let mi = stamp.wall.minute ?? 0
+        let s = stamp.wall.second ?? 0
+        let clock = String(format: "%04d/%d/%d %02d:%02d:%02d", y, mo, d, h, mi, s)
+        if let label = stamp.offsetLabel {
+            return "\(clock) \(label)"
+        }
+        return clock
+    }
+
+    static func parseExifOffset(_ text: String) -> Int? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^([+-])(\d{2}):?(\d{2})$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              match.numberOfRanges >= 4
+        else { return nil }
+        let ns = raw as NSString
+        let sign = ns.substring(with: match.range(at: 1)) == "-" ? -1 : 1
+        let hours = Int(ns.substring(with: match.range(at: 2))) ?? 0
+        let minutes = Int(ns.substring(with: match.range(at: 3))) ?? 0
+        return sign * (hours * 3600 + minutes * 60)
     }
 
     private static func parseExifDate(_ text: String) -> DateComponents? {
@@ -306,81 +454,63 @@ enum GeotagEngine {
         return nil
     }
 
-    private static func writeExif(
-        to url: URL,
-        localDate: DateComponents,
-        targetTZ: FixedOffsetTZ,
-        point: TrackPointLite?
-    ) throws {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let uti = CGImageSourceGetType(source)
-        else {
-            throw GeotagError.message("無法讀取影像")
-        }
-
-        let dateString = String(
-            format: "%04d:%02d:%02d %02d:%02d:%02d",
-            localDate.year ?? 0,
-            localDate.month ?? 0,
-            localDate.day ?? 0,
-            localDate.hour ?? 0,
-            localDate.minute ?? 0,
-            localDate.second ?? 0
+    /// Writes GPS coordinates only. Capture time and timezone tags stay unchanged.
+    /// ImageIO writes into the app temp folder first, then the original file is overwritten.
+    /// Sandboxed apps cannot create sibling temp files next to user-selected photos.
+    private static func writeGPS(to url: URL, point: TrackPointLite) throws {
+        var gps: [CFString: Any] = [
+            kCGImagePropertyGPSLatitudeRef: point.latitude >= 0 ? "N" : "S",
+            kCGImagePropertyGPSLatitude: abs(point.latitude),
+            kCGImagePropertyGPSLongitudeRef: point.longitude >= 0 ? "E" : "W",
+            kCGImagePropertyGPSLongitude: abs(point.longitude),
+            kCGImagePropertyGPSAltitudeRef: point.altitude >= 0 ? 0 : 1,
+            kCGImagePropertyGPSAltitude: abs(point.altitude),
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy:MM:dd"
+        gps[kCGImagePropertyGPSDateStamp] = formatter.string(from: point.timestamp)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let c = cal.dateComponents([.hour, .minute, .second], from: point.timestamp)
+        gps[kCGImagePropertyGPSTimeStamp] = String(
+            format: "%02d:%02d:%02d",
+            c.hour ?? 0,
+            c.minute ?? 0,
+            c.second ?? 0
         )
 
-        var exif: [CFString: Any] = [
-            kCGImagePropertyExifDateTimeOriginal: dateString,
-            kCGImagePropertyExifDateTimeDigitized: dateString,
-            kCGImagePropertyExifOffsetTimeOriginal: targetTZ.exifOffset,
-            kCGImagePropertyExifOffsetTimeDigitized: targetTZ.exifOffset,
-            kCGImagePropertyExifOffsetTime: targetTZ.exifOffset,
-        ]
-        let tiff: [CFString: Any] = [
-            kCGImagePropertyTIFFDateTime: dateString,
-        ]
+        let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("geotag-\(UUID().uuidString)")
+            .appendingPathExtension(ext)
+        defer { try? FileManager.default.removeItem(at: tmp) }
 
-        var gps: [CFString: Any] = [:]
-        if let point {
-            gps[kCGImagePropertyGPSLatitudeRef] = point.latitude >= 0 ? "N" : "S"
-            gps[kCGImagePropertyGPSLatitude] = abs(point.latitude)
-            gps[kCGImagePropertyGPSLongitudeRef] = point.longitude >= 0 ? "E" : "W"
-            gps[kCGImagePropertyGPSLongitude] = abs(point.longitude)
-            gps[kCGImagePropertyGPSAltitudeRef] = point.altitude >= 0 ? 0 : 1
-            gps[kCGImagePropertyGPSAltitude] = abs(point.altitude)
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(secondsFromGMT: 0)
-            formatter.dateFormat = "yyyy:MM:dd"
-            gps[kCGImagePropertyGPSDateStamp] = formatter.string(from: point.timestamp)
-            var cal = Calendar(identifier: .gregorian)
-            cal.timeZone = TimeZone(secondsFromGMT: 0)!
-            let c = cal.dateComponents([.hour, .minute, .second], from: point.timestamp)
-            gps[kCGImagePropertyGPSTimeStamp] = String(
-                format: "%02d:%02d:%02d",
-                c.hour ?? 0,
-                c.minute ?? 0,
-                c.second ?? 0
-            )
-        }
+        do {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let uti = CGImageSourceGetType(source)
+            else {
+                throw GeotagError.message("無法讀取影像")
+            }
 
-        var props: [CFString: Any] = [
-            kCGImagePropertyExifDictionary: exif,
-            kCGImagePropertyTIFFDictionary: tiff,
-        ]
-        if !gps.isEmpty {
+            var props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
             props[kCGImagePropertyGPSDictionary] = gps
+
+            guard let dest = CGImageDestinationCreateWithURL(tmp as CFURL, uti, 1, nil) else {
+                throw GeotagError.message("無法建立寫入目標")
+            }
+            CGImageDestinationAddImageFromSource(dest, source, 0, props as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw GeotagError.message("寫入 GPS 失敗")
+            }
         }
 
-        let tmp = url.deletingLastPathComponent()
-            .appendingPathComponent(UUID().uuidString + "." + url.pathExtension)
-        guard let dest = CGImageDestinationCreateWithURL(tmp as CFURL, uti, 1, nil) else {
-            throw GeotagError.message("無法建立寫入目標")
+        let data = try Data(contentsOf: tmp)
+        do {
+            try data.write(to: url, options: [])
+        } catch {
+            throw GeotagError.message("無法寫回照片：\(error.localizedDescription)")
         }
-        CGImageDestinationAddImageFromSource(dest, source, 0, props as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            try? FileManager.default.removeItem(at: tmp)
-            throw GeotagError.message("寫入 EXIF 失敗")
-        }
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
     }
 }

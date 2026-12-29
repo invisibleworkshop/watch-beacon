@@ -10,6 +10,13 @@ public enum GPXCodec {
         return f
     }()
 
+    /// myTracks and others write `2026-07-24T22:40:24.00000Z` (fractional seconds).
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
     public static func encode(
         points: [GPSPoint],
         name: String = "精確定位",
@@ -31,9 +38,22 @@ public enum GPXCodec {
             xml += "      <trkpt lat=\"\(point.latitude)\" lon=\"\(point.longitude)\">\n"
             xml += "        <ele>\(point.altitude)</ele>\n"
             xml += "        <time>\(isoFormatter.string(from: point.timestamp))</time>\n"
+            if point.speed >= 0 {
+                xml += "        <speed>\(point.speed)</speed>\n"
+            }
+            if point.course >= 0 {
+                xml += "        <course>\(point.course)</course>\n"
+            }
+            var extensions: [String] = []
             if point.horizontalAccuracy >= 0 {
                 // Non-standard but useful; ignored by most readers.
-                xml += "        <extensions><horizontalAccuracy>\(point.horizontalAccuracy)</horizontalAccuracy></extensions>\n"
+                extensions.append("<horizontalAccuracy>\(point.horizontalAccuracy)</horizontalAccuracy>")
+            }
+            if point.verticalAccuracy >= 0 {
+                extensions.append("<verticalAccuracy>\(point.verticalAccuracy)</verticalAccuracy>")
+            }
+            if !extensions.isEmpty {
+                xml += "        <extensions>\(extensions.joined())</extensions>\n"
             }
             xml += "      </trkpt>\n"
         }
@@ -103,17 +123,20 @@ public enum GPXCodec {
             let body = ns.substring(with: match.range(at: 3))
             let ele = firstDouble(in: body, tag: "ele") ?? 0
             let timeText = firstTag(in: body, tag: "time")
-            let timestamp = timeText.flatMap { isoFormatter.date(from: $0) } ?? Date()
+            let timestamp = timeText.flatMap(parseGPXTime) ?? Date()
             let accuracy = firstDouble(in: body, tag: "horizontalAccuracy") ?? -1
+            let verticalAccuracy = firstDouble(in: body, tag: "verticalAccuracy") ?? -1
+            let speed = firstDouble(in: body, tag: "speed") ?? -1
+            let course = firstDouble(in: body, tag: "course") ?? -1
             points.append(
                 GPSPoint(
                     latitude: lat,
                     longitude: lon,
                     altitude: ele,
                     horizontalAccuracy: accuracy,
-                    verticalAccuracy: -1,
-                    speed: -1,
-                    course: -1,
+                    verticalAccuracy: verticalAccuracy,
+                    speed: speed,
+                    course: course,
                     timestamp: timestamp
                 )
             )
@@ -129,6 +152,20 @@ public enum GPXCodec {
     public static func trackChunk(fromGPX data: Data, createdAt: Date = Date()) throws -> TrackChunkFile {
         let points = try decode(data: data)
         return TrackChunkFile(createdAt: createdAt, points: points)
+    }
+
+    /// Accepts `...T22:40:24Z` and fractional forms like `...T22:40:24.00000Z`.
+    static func parseGPXTime(_ text: String) -> Date? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let date = isoFormatter.date(from: trimmed) { return date }
+        if let date = isoFractionalFormatter.date(from: trimmed) { return date }
+        // `.00000` (5 digits) is valid ISO-8601; normalize to millis then retry.
+        let stripped = trimmed.replacingOccurrences(
+            of: #"\.\d+"#,
+            with: "",
+            options: .regularExpression
+        )
+        return isoFormatter.date(from: stripped)
     }
 
     private static func firstTag(in body: String, tag: String) -> String? {

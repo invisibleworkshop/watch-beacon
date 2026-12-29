@@ -16,7 +16,13 @@ final class CloudKitTrackSync: ObservableObject {
     @Published private(set) var lastConfirmedToWatchCount = 0
     /// Cloud records stamped `watchDeletedAt` after Watch ACK this run.
     @Published private(set) var lastMarkedWatchDeletedCount = 0
+    /// Diagnostics from the latest query (so 「0 待刪」is explainable when Mac still shows files).
+    @Published private(set) var lastCloudRecordCount = 0
+    @Published private(set) var lastSkippedWatchDeletedCount = 0
+    @Published private(set) var lastSkippedIncompleteCount = 0
     @Published var lastError: String?
+    /// One-line summary for the phone UI (not an error).
+    @Published private(set) var lastSyncSummary: String?
 
     private let container = CKContainer(identifier: CloudKitTracks.containerID)
     private var database: CKDatabase { container.privateCloudDatabase }
@@ -39,33 +45,35 @@ final class CloudKitTrackSync: ObservableObject {
         do {
             var pendingConfirmFileNames: [String] = []
             var verifiedNew = 0
+            var seen = 0
+            var skippedDeleted = 0
+            var skippedIncomplete = 0
 
-            let query = CKQuery(recordType: CloudKitTracks.recordType, predicate: NSPredicate(value: true))
-            let (results, _) = try await database.records(
-                matching: query,
-                inZoneWith: nil,
-                desiredKeys: nil,
-                resultsLimit: 100
-            )
-            let ordered = results.sorted { lhs, rhs in
-                let l = (try? lhs.1.get())?[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
-                let r = (try? rhs.1.get())?[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
+            // Follow query cursor — a single 200-record page hid newer uploads (e.g. after 12/14).
+            let cloudRecords = try await CloudKitTracks.fetchAllTrackRecords(from: database)
+            let ordered = cloudRecords.sorted { lhs, rhs in
+                let l = lhs[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
+                let r = rhs[CloudKitTracks.Field.createdAt.rawValue] as? Date ?? .distantPast
                 return l < r
             }
 
-            for (_, result) in ordered {
-                guard let record = try? result.get() else { continue }
+            for record in ordered {
+                seen += 1
 
                 // Watch already ACKed local delete — do not re-send confirm.
                 if record[CloudKitTracks.Field.watchDeletedAt.rawValue] as? Date != nil {
+                    skippedDeleted += 1
                     continue
                 }
 
-                guard let expected = record[CloudKitTracks.Field.checksumSHA256.rawValue] as? String,
-                      let fileName = record[CloudKitTracks.Field.fileName.rawValue] as? String,
-                      let asset = record[CloudKitTracks.Field.gpxAsset.rawValue] as? CKAsset,
-                      let assetURL = asset.fileURL
-                else { continue }
+                let prepared = await prepareRecordForChecksum(record)
+                guard let expected = prepared.checksum,
+                      let fileName = prepared.fileName,
+                      let assetURL = prepared.assetURL
+                else {
+                    skippedIncomplete += 1
+                    continue
+                }
 
                 let actual = try FileChecksum.sha256Hex(ofFileAt: assetURL)
                 guard actual.lowercased() == expected.lowercased() else {
@@ -81,21 +89,41 @@ final class CloudKitTrackSync: ObservableObject {
                 PhoneSessionManager.shared.confirmTracksToWatch(fileNames: pendingConfirmFileNames)
             }
 
+            lastCloudRecordCount = seen
+            lastSkippedWatchDeletedCount = skippedDeleted
+            lastSkippedIncompleteCount = skippedIncomplete
             lastVerifiedCount = verifiedNew
             lastConfirmedToWatchCount = pendingConfirmFileNames.count
             lastSyncAt = Date()
+            lastSyncSummary = """
+            雲端 \(seen) 檔；可驗證 \(verifiedNew)；已標手錶刪 \(skippedDeleted)；缺欄位/asset \(skippedIncomplete)
+            """
             if lastError?.localizedCaseInsensitiveContains("Checksum") != true {
                 lastError = nil
             }
+            // Mac 看得到、手機 0：常見是 Dev/Prod 環境不一致（seen==0）。
+            if seen == 0 {
+                lastError = """
+                手機 CloudKit 查到 0 筆 TrackFile。若 Mac「iCloud 軌跡」有檔，多半是環境不一致：Mac/手錶 Debug＝Development，手機正式版＝Production。請兩邊都用同種建置，或把 Development schema Deploy 到 Production。
+                """
+            } else if verifiedNew == 0, skippedIncomplete > 0, skippedDeleted + skippedIncomplete == seen {
+                lastError = "雲端有 \(seen) 檔，但無法讀取 GPX asset／欄位（\(skippedIncomplete)），故未通知手錶刪除。"
+            }
         } catch {
             let text = error.localizedDescription
+            lastCloudRecordCount = 0
+            lastSkippedWatchDeletedCount = 0
+            lastSkippedIncompleteCount = 0
+            lastVerifiedCount = 0
+            lastConfirmedToWatchCount = 0
+            lastSyncAt = Date()
+            lastSyncSummary = nil
             if text.localizedCaseInsensitiveContains("Did not find record type")
                 || text.localizedCaseInsensitiveContains("Unknown item type")
             {
-                lastVerifiedCount = 0
-                lastConfirmedToWatchCount = 0
-                lastSyncAt = Date()
-                lastError = nil
+                lastError = """
+                此環境沒有 TrackFile（常見：手機打 Production、檔在 Development）。請在 CloudKit Console 確認環境，或 Deploy Schema 到 Production。
+                """
                 return
             }
             if text.localizedCaseInsensitiveContains("Field")
@@ -115,6 +143,29 @@ final class CloudKitTrackSync: ObservableObject {
                 lastError = "CloudKit 驗證失敗：\(text)"
             }
         }
+    }
+
+    /// Query results sometimes omit a hydrated asset URL — re-fetch that record once.
+    private func prepareRecordForChecksum(_ record: CKRecord) async -> (
+        fileName: String?,
+        checksum: String?,
+        assetURL: URL?
+    ) {
+        func extract(_ record: CKRecord) -> (String?, String?, URL?) {
+            let fileName = record[CloudKitTracks.Field.fileName.rawValue] as? String
+            let checksum = record[CloudKitTracks.Field.checksumSHA256.rawValue] as? String
+            let url = (record[CloudKitTracks.Field.gpxAsset.rawValue] as? CKAsset)?.fileURL
+            return (fileName, checksum, url)
+        }
+
+        let first = extract(record)
+        if first.0 != nil, first.1 != nil, first.2 != nil {
+            return first
+        }
+        guard let refreshed = try? await database.record(for: record.recordID) else {
+            return first
+        }
+        return extract(refreshed)
     }
 
     /// Watch ACKed local deletion — stamp cloud records so we stop re-sending confirms.

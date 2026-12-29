@@ -6,6 +6,6 @@ struct PreciseGeotagMacApp: App {
         WindowGroup {
             MacRootView()
         }
-        .defaultSize(width: 820, height: 720)
+        .defaultSize(width: 1400, height: 860)
     }
 }

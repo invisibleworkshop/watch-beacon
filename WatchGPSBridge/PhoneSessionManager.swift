@@ -197,13 +197,19 @@ final class PhoneSessionManager: ObservableObject {
             case .notRecording:
                 return "手錶可連線，但目前未在記錄。請在手錶上打開「精確定位」並按下開始。"
             case .unreachable:
-                return "手錶未回應狀態查詢。請確認手錶已解鎖、Companion 已安裝，並靠近 iPhone。"
+                return """
+                手錶未回應狀態查詢。請確認手錶已解鎖、Companion 已安裝，並靠近 iPhone。
+                若已在可通訊範圍內仍無法連線（換錶或重設後常見），請在 iPhone 與手錶都關閉再開啟「藍牙」後再試。
+                """
             case .notPaired:
                 return "此 iPhone 尚未配對 Apple Watch。"
             case .companionMissing:
                 return "系統回報手錶未安裝「精確定位」。請在手錶上安裝 Companion App。"
             case .connectivityFailed(let detail):
-                return detail
+                return """
+                \(detail)
+                若已在可通訊範圍內仍無法連線，請在 iPhone 與手錶都關閉再開啟「藍牙」後再試。
+                """
             }
         }
     }

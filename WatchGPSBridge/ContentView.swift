@@ -258,8 +258,13 @@ struct ContentView: View {
             statusRow(
                 title: "本次驗證",
                 value: "待手錶刪 \(cloud.lastConfirmedToWatchCount) 檔；雲端已標手錶刪 \(cloud.lastMarkedWatchDeletedCount)",
-                ok: cloud.lastConfirmedToWatchCount == 0
+                ok: cloud.lastConfirmedToWatchCount == 0 && cloud.lastError == nil
             )
+            if let summary = cloud.lastSyncSummary {
+                Text(summary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             if let error = cloud.lastError {
                 Text(error)
                     .font(.footnote)

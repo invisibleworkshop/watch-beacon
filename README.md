@@ -63,7 +63,7 @@ iCloud Drive / 精確定位 / Documents / Tracks /
   ...
 ```
 
-每個檔案約 1 萬點（GPX 1.1）。目前開啟中的檔會持續覆寫進度；滿 1 萬點後封存並開新檔。可連續記錄，不設總上限。
+每個檔案約 1 萬點（GPX 1.1）。每個點保存座標、高度、時間、速度、航向，以及水平精度與垂直精度。速度與航向寫在 GPX 標準欄位；精度寫在 extensions。目前開啟中的檔會持續覆寫進度；滿 1 萬點後封存並開新檔。可連續記錄，不設總上限。
 
 舊版曾使用 geotag JSON（`TrackChunkFile`）；iPhone 開啟舊檔會讀取後改寫為 GPX。Mac App「格式互轉」可 GPX ⇄ JSON 雙向轉換。
 
@@ -79,17 +79,32 @@ open WatchGPSBridge.xcodeproj
 
 功能：
 
-1. **照片 Geotag**：選軌跡目錄（GPX／舊 JSON）與照片目錄，修正 EXIF 時區並寫入 GPS  
-2. **格式互轉**：GPX ⇄ geotag JSON（單檔或整個資料夾）
+1. **照片與地圖**：這一頁用本機已索引的 GPS Waypoint。Waypoint 區間預設為第一天到最後一天，左側日期列表只列出區間內、Waypoint 裡實際有的日期。點選日期後只列出當天 Waypoint；未點選日期則列出區間內全部。日期與 Waypoint 都可用 Shift 選連續區間。Waypoint 清單上方可用時分選擇器按「跳到」，清單會選取並移到當天最接近該時分的 Waypoint。Waypoint 清單下方可按「計算」，顯示目前列出或 Shift 選取範圍的點數、開始／結束時間、經過時間、最高／最低高度、最大爬升（單一段連續上升的最大值），以及總爬升／總下降。Waypoint 會畫在 Apple 地圖上。選擇照片後用下拉選單選擇取點方式。按「開始 Geotag」才依取點方式對點。有選取照片時只重新對點選取的檔案；沒有選取時只處理尚未對應軌跡的照片。變更取點方式時會保留已有的對點結果。三種方式為：依最大時間差插點、不論時間差取前後兩點插點、指定地圖地點。時間對點時兩點之間按時間比例計算位置。確認結果後按「寫入 Geotag」寫入已對點的照片 GPS。「寫入 Geotag」不會重新對點。照片清單的 GPS 欄只顯示原檔已有的座標，寫入後才會更新。拍攝時間與時區維持原樣。照片與 GPS 地點過濾在表頭欄位名稱上，都可依日期過濾。Geotag 處理清單中目前列出的照片，並對本機索引中的全部 Waypoint 取點。地圖右上角可搜尋地點，選好後地圖會移到該處。指定地圖地點時，在地圖上點選位置，選取的照片會寫入同一個 GPS。
+2. **軌跡**：這裡列出 iCloud 軌跡與匯入的本機 GPX，並顯示索引狀態。App 啟動時會把 iCloud 軌跡寫入本機 SQLite 索引；也可按「更新索引」。按「匯入本機 GPX」會把本機軌跡一併寫入同一份索引。索引檔放在本機 Application Support，並保存速度、航向、水平精度與垂直精度。照片頁不需要逐檔選軌跡。舊 GPX 若沒有這些欄位，索引會記成未知。
 
-時區模式：
+寫入會改原檔，請先備份。時區修改請用獨立的 EXIF 編輯器。
 
-| 模式 | 例子 | 用途 |
-|------|------|------|
-| **保持牆上時間，改套目標時區**（預設） | `12:00+8` → `12:00+9` | 時區標籤錯了，當地牆上時間其實正確 |
-| **同一瞬間換算** | `12:00+8` → `13:00+9` | 絕對時間不變，只換顯示時區 |
+## Mac App：EXIF 編輯器
 
-先不要勾「實際寫入」可預覽；確認後再寫入（會改原檔，請先備份）。
+獨立 SwiftUI macOS App，Bundle ID：`com.invisibleworkshop.exifeditor`。讀寫 JPG／NEF／XMP 依賴本機 `exiftool`（`brew install exiftool`）。
+
+```bash
+./scripts/generate-xcodeproj.sh
+open WatchGPSBridge.xcodeproj
+# scheme：ExifEditorMac
+```
+
+功能：
+
+1. 選擇目錄，讀取 JPG、NEF、XMP
+2. 依廠牌、攝影參數（可多選）與拍攝牆上時間區間過濾
+3. 清單列出符合條件的檔案
+4. 將符合條件的檔案改到新時區：同時更新 `OffsetTimeOriginal` 與拍攝牆上時間  
+   例：`08:00 GMT+8` → `09:00 GMT+9`  
+   若原檔沒有 `OffsetTimeOriginal`，先用指定來源時區解讀（預設系統時區）
+5. 若檔名以 `yyyymmdd_hhmiss_` 開頭，寫入後一併改成新的拍攝時間
+
+寫入會改原檔，請先備份。
 
 ### 可選：Python CLI（開發／批次）
 
@@ -146,6 +161,7 @@ Shared/                 共用模型、GPXCodec
 WatchGPSBridge/         iPhone（接收、iCloud 輪轉 GPX、通知、Intent）
 WatchGPSBridgeWatch/    Watch Companion
 PreciseGeotagMac/       macOS Geotag App（可上架）
+ExifEditorMac/          獨立 macOS EXIF 編輯器
 tools/geotag_photos.py  可選 CLI
 tools/geotag_lib.py     CLI 核心（含 GPX）
 project.yml
