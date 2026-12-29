@@ -54,6 +54,12 @@ final class CloudKitTracksStore: ObservableObject {
     @Published private(set) var mergedItems: [MergedCloudTrackItem] = []
     @Published private(set) var cloudRows: [CloudTrackRow] = []
     @Published private(set) var isLoading = false
+    /// True only after a CloudKit list query finished without a transport/query failure.
+    /// Index sync must not treat a failed refresh (`items == []`) as “cloud is empty”.
+    @Published private(set) var lastRefreshSucceeded = false
+    /// False when MergedTrackFile could not be queried (missing index / schema). An empty
+    /// `mergedItems` in that case is not proof the merged records were deleted.
+    @Published private(set) var lastMergedRefreshSucceeded = false
     @Published var lastError: String?
     @Published var statusLine = ""
 
@@ -62,6 +68,9 @@ final class CloudKitTracksStore: ObservableObject {
 
     func refresh() async {
         isLoading = true
+        lastRefreshSucceeded = false
+        lastMergedRefreshSucceeded = false
+        lastError = nil
         defer { isLoading = false }
         do {
             // Paginate past the 200-record page cap. Sort client-side by custom `createdAt`
@@ -94,7 +103,12 @@ final class CloudKitTracksStore: ObservableObject {
             items = next.sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
             mergedItems = mergedList
             rebuildCloudRows()
-            lastError = nil
+            lastRefreshSucceeded = true
+            // fetchMergedItemsToleratingMissingType leaves this false when the merged
+            // query is not indexable; a missing record type is treated as an empty list.
+            if lastError == nil {
+                lastMergedRefreshSucceeded = true
+            }
             if cloudRows.isEmpty {
                 statusLine = "尚無雲端軌跡（手錶上傳後會出現）"
             } else {
@@ -106,6 +120,8 @@ final class CloudKitTracksStore: ObservableObject {
                 items = []
                 mergedItems = []
                 rebuildCloudRows()
+                lastRefreshSucceeded = true
+                lastMergedRefreshSucceeded = true
                 lastError = nil
                 statusLine = "尚無 TrackFile（請先用手錶上傳一筆軌跡，或到 CloudKit Console → Development 建立 record type TrackFile）"
                 return
@@ -411,7 +427,8 @@ final class CloudKitTracksStore: ObservableObject {
             }
             if Self.isNotIndexable(error) {
                 lastError = Self.friendlyCloudKitError(error)
-                return []
+                lastMergedRefreshSucceeded = false
+                return mergedItems
             }
             throw error
         }

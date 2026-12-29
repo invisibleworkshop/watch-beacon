@@ -226,6 +226,7 @@ enum GeotagEngine {
         maxDeltaSeconds: Int,
         matchMode: GeotagMatchMode = .withinMaxDelta,
         fixedPoint: TrackPointLite? = nil,
+        fallbackTimeZone: TimeZone = .current,
         write: Bool,
         log: (String) -> Void
     ) -> (matched: Int, skipped: Int, failed: Int) {
@@ -257,7 +258,7 @@ enum GeotagEngine {
                         continue
                     }
                 }
-                let utc = stamp.map(captureUTC(stamp:)) ?? Date()
+                let utc = stamp.map { captureUTC(stamp: $0, fallbackTimeZone: fallbackTimeZone) } ?? Date()
 
                 let match: (point: TrackPointLite, delta: TimeInterval)?
                 if matchMode == .mapPin {
@@ -329,12 +330,14 @@ enum GeotagEngine {
     }
 
     /// Instant used to look up GPS. Prefer the photo's own EXIF offset.
-    static func captureUTC(stamp: PhotoCaptureStamp) -> Date {
+    /// Photos without `OffsetTimeOriginal` use `fallbackTimeZone` (the Geotag photo timezone),
+    /// not silently the Mac clock — travel shots are often geotagged after returning home.
+    static func captureUTC(stamp: PhotoCaptureStamp, fallbackTimeZone: TimeZone = .current) -> Date {
         var cal = Calendar(identifier: .gregorian)
         if let offset = stamp.offsetSeconds, let tz = TimeZone(secondsFromGMT: offset) {
             cal.timeZone = tz
         } else {
-            cal.timeZone = .current
+            cal.timeZone = fallbackTimeZone
         }
         return cal.date(from: stamp.wall) ?? Date()
     }

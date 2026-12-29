@@ -80,10 +80,24 @@ final class WaypointIndexStore: ObservableObject {
             revision += 1
         }
 
+        // A failed CloudKit refresh leaves items/mergedItems empty. Purging then would
+        // wipe the local waypoint index even though the GPX files are still in iCloud.
+        guard store.lastRefreshSucceeded else {
+            lastError = store.lastError ?? "尚未成功載入 iCloud 軌跡，略過索引同步以免清除本機 Waypoint"
+            return
+        }
+
         let liveIDs = Set(store.items.map { Self.cloudFragmentID($0.recordName) }
             + store.mergedItems.map { Self.cloudMergedID($0.recordName) })
-        let staleCloud = sources.filter {
-            ($0.kind == .cloudFragment || $0.kind == .cloudMerged) && !liveIDs.contains($0.id)
+        let staleCloud = sources.filter { source in
+            switch source.kind {
+            case .cloudFragment:
+                return !liveIDs.contains(source.id)
+            case .cloudMerged:
+                return store.lastMergedRefreshSucceeded && !liveIDs.contains(source.id)
+            default:
+                return false
+            }
         }
         for source in staleCloud {
             deleteSource(id: source.id)
