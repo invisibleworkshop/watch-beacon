@@ -17,6 +17,8 @@ struct TrackMapView: View {
     @State private var photoFocusHighlight: MapHighlightPoint?
     /// Empty = follow Mac system time zone.
     @State private var gpsTimeZoneChoice = ""
+    /// Used when a photo has DateTimeOriginal but no OffsetTimeOriginal.
+    @State private var photoTimeZoneChoice = ""
     @State private var fitToken = 0
     @State private var searchFocus: MapSearchFocus?
     @State private var mapStyle: MapDisplayStyle = .standard
@@ -122,6 +124,12 @@ struct TrackMapView: View {
             applyPhotoFilters()
             applyGPSFilters()
             Task { await reloadIndexedWaypoints() }
+        }
+        .onChange(of: photoTimeZoneChoice) { _, _ in
+            applyPhotoFilters()
+            if didMapPhotos {
+                rematchPhotosToTracks(only: Set(photoItems.map(\.id)))
+            }
         }
         .onChange(of: gpsRangeStart) { oldValue, newValue in
             guard !gpsCalendar.isDate(oldValue, inSameDayAs: newValue) else { return }
@@ -710,6 +718,21 @@ struct TrackMapView: View {
                         }
                     }
                     .pickerStyle(.menu)
+                    HStack {
+                        Text("照片時區")
+                        Picker("", selection: $photoTimeZoneChoice) {
+                            Text(systemTimeZoneLabel).tag("")
+                            ForEach(FixedOffsetTZ.common) { tz in
+                                Text(tz.label).tag("offset:\(tz.secondsFromGMT)")
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
+                    }
+                    Text("照片沒有 EXIF OffsetTimeOriginal 時，用此時區把拍攝時間換成 UTC 再對軌跡。出國照片請選拍攝地時區。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if matchMode == .withinMaxDelta {
                         HStack {
                             Text("最大時間差（秒）")
@@ -1126,6 +1149,20 @@ struct TrackMapView: View {
         return TimeZone(identifier: gpsTimeZoneChoice) ?? .current
     }
 
+    private var photoFallbackTimeZone: TimeZone {
+        if photoTimeZoneChoice.isEmpty { return .current }
+        if photoTimeZoneChoice.hasPrefix("offset:"),
+           let seconds = Int(photoTimeZoneChoice.dropFirst("offset:".count)),
+           let tz = TimeZone(secondsFromGMT: seconds) {
+            return tz
+        }
+        return TimeZone(identifier: photoTimeZoneChoice) ?? .current
+    }
+
+    private func photoCaptureUTC(_ stamp: PhotoCaptureStamp) -> Date {
+        GeotagEngine.captureUTC(stamp: stamp, fallbackTimeZone: photoFallbackTimeZone)
+    }
+
     private var systemTimeZoneLabel: String {
         let tz = TimeZone.current
         let offset = tz.secondsFromGMT()
@@ -1175,7 +1212,7 @@ struct TrackMapView: View {
         photoFocusHighlight = nil
         gpsSelection = nil
         guard let stamp = photo.captureStamp else { return }
-        let utc = GeotagEngine.captureUTC(stamp: stamp)
+        let utc = photoCaptureUTC(stamp)
         Task { await focusNearestWaypoint(for: photo.id, whenUTC: utc) }
     }
 
@@ -1368,7 +1405,7 @@ struct TrackMapView: View {
 
     private func earliestPhotoCaptureDay() -> Date? {
         let stamps = photoItems.compactMap(\.captureStamp)
-        guard let earliestUTC = stamps.map({ GeotagEngine.captureUTC(stamp: $0) }).min() else { return nil }
+        guard let earliestUTC = stamps.map({ photoCaptureUTC($0) }).min() else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = gpsDisplayTimeZone
         return calendar.startOfDay(for: earliestUTC)
@@ -1377,7 +1414,7 @@ struct TrackMapView: View {
     private func matchesPhotoFilters(_ item: MapPhotoItem) -> Bool {
         if photoDateFilterOn {
             guard let stamp = item.captureStamp else { return false }
-            let utc = GeotagEngine.captureUTC(stamp: stamp)
+            let utc = photoCaptureUTC(stamp)
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = gpsDisplayTimeZone
             if !calendar.isDate(utc, inSameDayAs: photoDateFilter) {
@@ -1444,7 +1481,7 @@ struct TrackMapView: View {
         let storedWrites: [(url: URL, point: TrackPointLite)] = targets.compactMap { item in
             guard let lat = item.matchedLatitude, let lon = item.matchedLongitude else { return nil }
             let stamp = item.captureStamp
-            let utc = stamp.map(GeotagEngine.captureUTC(stamp:)) ?? Date()
+            let utc = stamp.map(photoCaptureUTC) ?? Date()
             return (
                 item.url,
                 TrackPointLite(
@@ -1502,6 +1539,7 @@ struct TrackMapView: View {
                             throw GeotagError.message("請先到「軌跡」頁建立本機 Waypoint 索引")
                         }
                     }
+                    let fallbackTZ = photoFallbackTimeZone
                     result = await Task.detached(priority: .userInitiated) {
                         var scoped: [URL] = []
                         for url in photos {
@@ -1518,6 +1556,7 @@ struct TrackMapView: View {
                             maxDeltaSeconds: delta,
                             matchMode: mode,
                             fixedPoint: pin,
+                            fallbackTimeZone: fallbackTZ,
                             write: false
                         ) { line in
                             sink.append(line)
@@ -1580,7 +1619,7 @@ struct TrackMapView: View {
                 return next
             }
             guard let stamp = item.captureStamp, !matchTrack.isEmpty else { return next }
-            let utc = GeotagEngine.captureUTC(stamp: stamp)
+            let utc = photoCaptureUTC(stamp)
             if let matched = GeotagEngine.matchedPoint(
                 in: matchTrack,
                 whenUTC: utc,
@@ -1625,7 +1664,7 @@ struct TrackMapView: View {
     }
 
     private func photoTimeText(_ stamp: PhotoCaptureStamp) -> String {
-        let utc = GeotagEngine.captureUTC(stamp: stamp)
+        let utc = photoCaptureUTC(stamp)
         return GPSTimeFormat.string(for: utc, timeZone: gpsDisplayTimeZone)
     }
 
