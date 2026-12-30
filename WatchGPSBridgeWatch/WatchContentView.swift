@@ -42,7 +42,7 @@ struct WatchContentView: View {
                 HStack {
                     Button(location.isTracking ? "停止" : "開始") {
                         if location.isTracking {
-                            location.stopTracking()
+                            session.stopTrackingAndSeal()
                         } else {
                             location.startTracking()
                         }
